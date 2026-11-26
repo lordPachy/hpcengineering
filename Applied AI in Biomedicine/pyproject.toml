@@ -17,7 +17,10 @@ dependencies = [
     "scikit-learn (>=1.9.1,<2.0.0)",
     "imblearn (>=0.0,<0.1)",
     "shap (>=0.52.0,<0.53.0)",
-    "torch (>=2.15.0,<3.0.0)"
+    "torch (>=2.15.0,<3.0.0)",
+    "medmnist (>=3.0.2,<4.0.0)",
+    "captum (>=0.9.0,<0.10.0)",
+    "scikit-image (>=0.26.0,<0.27.0)"
 ]
 
 package-mode = "false"
