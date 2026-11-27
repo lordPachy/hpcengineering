@@ -1,0 +1,895 @@
+---
+title: "Interactive TA-02"
+date: "27/11/2026"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+| &nbsp; | &nbsp; | &nbsp; | &nbsp; | &nbsp; | &nbsp; |  &nbsp; |
+| :-- | :-: | :-: | :-: | :-: | :-: | :-: |
+| **Student ID** | 11172853 | 10896043 | 10854350 | 11204182 | 10828451 | 11159911 |
+| **Surname** | Calzona | Hu | De Giorgio | Phan | Colombo | Luomi |
+| **Name**   | Francesco | Alessandro | Domenico | Minh Anh Tuan | Andrea | Sampsa Olavi |
+
+```{r setup, include=FALSE}
+# Import modules
+library(cmdstanr)
+library(posterior)
+library(ggplot2)
+library(bayesplot)
+library(patchwork)
+
+# library(patchwork)
+
+# Create stan folder if does not exists
+if (!dir.exists("./stan")) {
+    dir.create("./stan")
+}
+```
+
+# Analyzing HIV Drug Resistance
+
+We consider the dataset data set publicly available from the Stanford [HIV Drug Resistance Database][1]
+
+<!-- References -->
+[1]: https://hivdb.stanford.edu/pages/published_analysis/genophenoPNAS2006/
+
+```{r}
+# Import responses
+Y <- read.csv("Y.csv", row.names = 1)
+```
+
+```{r}
+# Import covariates
+X <- read.csv("X.csv", row.names = 1)
+```
+
+The features (columns of $X$) are given by mutation/position pairs. Define 
+\begin{array}{ll}
+    X_{i,j} & \text{1 if the $i$th patient has the $j$th mutation/position pair and 0 otherwise}, \\
+    Y_{i,k} & \text{resistance of patient $i$ to drug $k$}.
+\end{array}
+For example, in the dataset, three different mutations (A, C, and D) are observed at position 63 in the protease, and so three columns of $X$ (named P63.A, P63.C, and P63.D) indicate the presence or absence of each mutation at this position.
+
+For the moment, consider only the 1st drug, i.e. the first column of $Y$ let the response $y_i$ be a suitable transformation of such values.
+
+## Select data and discard missing values
+
+```{r}
+# Check NaN
+colSums(is.na(Y))
+
+# Save covariates names
+cov_names <- colnames(X)
+
+# Get first column and discard NaNs
+y <- Y[["APV"]]
+keep <- which(!is.na(y))
+y <- y[keep]
+
+# Use only the first 100 covariates 
+X <- as.matrix(X)[keep, 1:100 , drop = FALSE]
+```
+
+```{r}
+# plot data
+hist(y, col = 'steelblue', breaks = 10)
+```
+
+```{r}
+hist(log(y), col = 'steelblue', breaks = 10)
+```
+
+```{r}
+# let's work with the log of the data
+y <- log(y)
+```
+
+## Sparse regression priors
+
+$\newcommand{\iid}{\stackrel{\tiny\mbox{iid}}{\sim}}$
+$\newcommand{\ind}{\stackrel{\tiny\mbox{ind}}{\sim}}$
+We assume a linear model:
+
+$$
+    y_i = \alpha + x_i^T \beta + \varepsilon_i, \quad \varepsilon_i \iid \mathcal{N}(0, \sigma^2)
+$$
+
+and consider several possible prior specifications for $\beta$
+
+1. The **Gaussian** prior:
+   \begin{equation*}
+       \beta_j \iid \mathcal{N}(0, \tau^2) \tag{1}
+   \end{equation*}
+
+2. The **Laplace** prior:
+    \begin{equation*}
+        \beta_j \iid \mathcal{DE}(0, \tau) \tag{2}
+    \end{equation*}
+    where $\mathcal{DE}$ denotes the Double Exponential or Laplace distribution, which has density
+    $$
+        f(x) = \frac{1}{2\tau}\exp\left(-\frac{|x|}{\tau}\right).
+    $$ 
+
+3. The **spike-and-slab** prior by [Ishwaran and Rao (2005)][1]:
+    \begin{align*}
+        \beta_j \mid p_j &\ind p_j\ \mathcal{N}(0, \tau^2_1) + (1 - p_j)\ \mathcal{N}(0, \tau^2_2) \\ \tag{3}
+        p_j &\iid \text{Bern}(0.5)
+    \end{align*}
+   Here $\tau_1 \ll \tau_2$.
+
+4. The **spike-and-slab Lasso** prior:
+   \begin{align*}
+       \beta_j \mid p_j &\ind p_j\ \mathcal{DE}(0, \tau_1) + (1 - p_j)\ \mathcal{DE}(0, \tau_2) \\ \tag{4}
+       p_j &\iid \text{Bern}(0.5)
+    \end{align*}
+   Here $\tau_1 \ll \tau_2$.
+
+5. The **Horseshoe** prior:
+    \begin{align*}
+        \beta_j \mid \lambda_j &\ind \mathcal{N}(0, \lambda^2_j \tau^2) \\ \tag{5}
+        \lambda_j &\iid \mathcal{HC}(0, 1)
+    \end{align*}
+
+6. The **finnish** (or regularised) **Horseshoe** prior:
+    \begin{align*}
+        \beta_j \mid \widetilde{\lambda}^2_j &\ind \mathcal{N}(0, \widetilde{\lambda}_j^2 \tau^2) \\ \tag{6}
+        \widetilde{\lambda}^2_j &= \frac{c^2\lambda_j^2}{c^2 + \tau^2 \lambda_j^2} \\
+        \lambda_j &\iid \mathcal{HC}(0, 1) \\
+        c &\sim \text{Inv-Gamma}(a, b)
+    \end{align*}
+
+<!-- References -->
+[1]: https://projecteuclid.org/journals/annals-of-statistics/volume-33/issue-2/Spike-and-slab-variable-selection-Frequentist-and-Bayesian-strategies/10.1214/009053604000001147.full
+
+
+## Exercise 1:
+
+1) Plot the marginal distribution of $\beta_j$ under the different priors.  
+   *Hint: if you cannot marginalize out latent variable analytically, you can use Monte Carlo simulation*.
+
+2) Remember the usual analogy between the penalized MLE (maximul log likelihood estimator) and the MAP (maximum a posteriori). In fact:
+   $$
+       \log \pi(\beta \mid \mathbf{y}) \propto \sum_{i=1}^n \ell(y_i \mid \beta) + \log \pi(\beta)
+   $$
+   where $\ell(y_i \mid \beta)$ it the log-likelihood for the $i$-th datum.  
+   Some priors can be seen as analogous to "famous" penalties in the frequentist literature. Can you recognize them?
+
+
+3) It is often useful to interpret the frequentist penalties in terms of the norm of the vector $\beta$. For instance, for ridge regression the penalty is
+   $$
+       \lambda \|\beta \|_2^2
+   $$
+   Given a particular penalty, it is interesting to look at the "unit ball" of the corresponding norm when the dimension of $\beta$ is equal to 2, i.e. plotting the set
+   $$
+       \{ \beta_1, \beta_2 \in \mathbb R: \|\beta \|_\pi = 1 \}
+   $$
+   where $\| \cdot \|_\pi$ is the norm associated to the prior / penalty in the regression.  
+   Approximating  the log density of $\beta_j$ under the Horseshoe with the lower bound from [Carvalho et al (2010)][1] for $\beta_j \neq 0$
+   $$
+       \log \pi(\beta_j \mid \tau) \geq - \log \log \left(1 + \frac{2 \tau^2}{\beta_j^2} \right)
+   $$
+   plot the unit-ball according to the penalties associated to priors $(1)$, $(2)$ and $(5)$.
+
+<!-- References -->
+[1]: https://www.jstor.org/stable/25734098
+
+### Solution
+
+**Plots - Marginal prior for $\beta$**
+
+```{r}
+# This is just one possible layout for your plots. Feel free to delete it and create your own.
+
+library(patchwork)
+
+# Common grid
+xgrid <- seq(-5, 5, length.out = 1000)
+
+tau <- 1
+tau1 <- 0.1
+tau2 <- 100
+a_c  <- 1
+b_c  <- 1
+S     <- 20000
+lam   <- abs(rcauchy(S)) 
+c_sl  <- 1 / rgamma(S, shape = a_c, rate = b_c)  
+lam_t <- sqrt(c_sl^2 * lam^2 / (c_sl^2 + tau^2 * lam^2))
+
+dlaplace <- function(x, s) exp(-abs(x)/s) / (2*s)
+
+mc_dens <- function(x, sds) vapply(x, function(xx) mean(dnorm(xx, 0, sds)), numeric(1))
+
+
+# Normal
+p_norm <- ggplot(data.frame(x = xgrid, y = dnorm(xgrid, 0, tau)), aes(x = x, y = y)) +
+    geom_line() +
+    coord_cartesian(ylim = c(0, NA)) +
+    ggtitle("Normal") +
+    theme_minimal() +
+    theme(plot.title = element_text(size = 12))
+
+# Laplace
+p_laplace <- ggplot(data.frame(x = xgrid, y = dlaplace(xgrid, tau)), aes(x = x, y = y)) +
+    geom_line() +
+    coord_cartesian(ylim = c(0, NA)) +
+    ggtitle("Laplace") +
+    theme_minimal() +
+    theme(plot.title = element_text(size = 12))
+
+sp_sl <- 0.5*dnorm(xgrid, 0, tau1) + 0.5*dnorm(xgrid, 0, tau2)
+# Spike and Slab
+p_ss <- ggplot(data.frame(x = xgrid, y = sp_sl), aes(x = x, y = y)) +
+    geom_line() +
+    coord_cartesian(ylim = c(0, NA)) +
+    ggtitle("Spike and Slab") +
+    theme_minimal() +
+    theme(plot.title = element_text(size = 12))
+
+sp_sl_lasso <- 0.5*dlaplace(xgrid, tau1) + 0.5*dlaplace(xgrid, tau2)
+# Spike and Slab Lasso
+p_ssl <- ggplot(data.frame(x = xgrid, y = sp_sl_lasso), aes(x = x, y = y)) +
+    geom_line() +
+    coord_cartesian(ylim = c(0, NA)) +
+    ggtitle("Lasso Spike and Slab") +
+    theme_minimal() +
+    theme(plot.title = element_text(size = 12))
+
+horseshoe <- mc_dens(xgrid, lam * tau)
+# Horseshoe
+p_hs <- ggplot(data.frame(x = xgrid, y = horseshoe), aes(x = x, y = y)) +
+  geom_line() +
+    coord_cartesian(ylim = c(0, NA)) +
+    ggtitle("Horseshoe") +
+    theme_minimal() +
+    theme(plot.title = element_text(size = 12))
+
+finnish_horsehoe <- mc_dens(xgrid, lam_t * tau)
+# Finnish Horseshoe
+p_fhs <- ggplot(data.frame(x = xgrid, y = finnish_horsehoe), aes(x = x, y = y)) +
+    geom_line() +
+    coord_cartesian(ylim = c(0, NA)) +
+    ggtitle("Finnish Horseshoe") +
+    theme_minimal() +
+    theme(plot.title = element_text(size = 12))
+
+# Show 2x3 layout
+
+(p_norm | p_ss | p_hs) / (p_laplace | p_ssl | p_fhs)
+```
+
+**Known penalizations**
+
+| Prior | $-\log\pi(\beta)$ | Penalized Regression | Unit Ball |
+| :-- | :-- | :-- | :-- |
+| Gaussian | $\log{(\frac{1}{\sqrt{2\pi\tau^2}})}-\frac{\beta_j^2}{2\tau^2}$ | Ridge | Unit circle |
+| Laplace | $\log{(\frac{1}{2\tau})}-\frac{|\beta_j|}{\tau}$ | Lasso | Square |.
+
+If we consider the expression provided in the text of part 2, we can see what $\log{\pi(\beta_j)}$ looks like for the various priors.
+Gaussian prior:
+$$\log{\pi(\beta_j)}=\log(\frac{e^{-\frac{\beta_j^2}{2\tau^2}}}{\sqrt{2\pi\tau^2}})$$
+$$\propto -\frac{\beta_j^2}{2\tau^2}$$
+which is the $L2$ penalization with coefficient $-\frac{1}{2\tau^2}$ (coherent with the fact we are trying maximize a quantity).
+Laplace prior:
+$$\log{\pi(\beta_j)}=\log(\frac{e^{-\frac{|\beta_j|}{\tau}}}{2\tau})$$
+$$\propto -\frac{|\beta_j|}{\tau}$$
+which is the $L1$ penalization (same as ridge regression penalty) with coefficient $-\frac{1}{\tau}$.
+The two spike and slab priors cannot be rewritten easily.
+Spike and slab prior (consider $\pi(p_j)$ to be p.m.f. of $p_j$)
+
+$$\pi(\beta_j)=\sum[ {p_j\frac{e^{-\frac{\beta_j^2}{2\tau^2_1}}}{\sqrt{2\pi\tau^2_1}} + (1-p_j)\frac{e^{-\frac{\beta_j^2}{2\tau^2_2}}}{\sqrt{2\pi\tau^2_2}}]\pi(p_j)}$$
+$$\pi(\beta_j)=\frac{1}{2}\frac{e^{-\frac{\beta_j^2}{2\tau^2_1}}}{\sqrt{2\pi\tau^2_1}} + \frac{1}{2}\frac{e^{-\frac{\beta_j^2}{2\tau^2_2}}}{\sqrt{2\pi\tau^2_2}}$$
+$$\log{\pi(\beta_j)}=\log{(\frac{1}{2}\frac{e^{-\frac{\beta_j^2}{2\tau^2_1}}}{\sqrt{2\pi\tau^2_1}} + \frac{1}{2}\frac{e^{-\frac{\beta_j^2}{2\tau^2_2}}}{\sqrt{2\pi\tau^2_2}})}$$
+which is not easily linkable to any frequentist penalization.
+However, if we consider $\pi(\beta_j|p_j)$, we can clearly see we recover the previous L2 regularization, with coefficient depending on $p_j$: $$\log\pi(\beta_j|p_j)\propto -\frac{\beta_j^2}{2(p_j\tau_1^2+(1-p_j)\tau_2^2)}$$
+
+Spike and slab lasso prior:
+$$\pi(\beta_j)=\sum[ {p_j\frac{e^{-\frac{|\beta_j|}{\tau_1}}}{2\tau_1} + (1-p_j)\frac{e^{-\frac{|\beta_j|}{\tau_2}}}{2\tau_2}]\pi(p_j)}$$
+$$\pi(\beta_j)=\frac{1}{2}\frac{e^{-\frac{|\beta_j|}{\tau_1}}}{2\tau_1} + \frac{1}{2}\frac{e^{-\frac{|\beta_j|}{\tau_2}}}{2\tau_2}$$
+$$\log{\pi(\beta_j)}=\log{(\frac{1}{2}\frac{e^{-\frac{|\beta_j|}{\tau_1}}}{2\tau_1} + \frac{1}{2}\frac{e^{-\frac{|\beta_j|}{\tau_2}}}{2\tau_2})}$$
+which is not easily linkable to any frequentist penalization.
+However, if we consider $\pi(\beta_j|p_j)$, we can clearly see we recover the previous L1 regularization, with coefficient depending on $p_j$: $$\log\pi(\beta_j|p_j)\propto -\frac{|\beta_j|}{p_j\tau_1+(1-p_j)\tau_2}$$
+In the case of Horshoe and the finnish Horshoe prior, it is even more difficult to calculate analytically the value of the integral $\pi(\beta_j) = \int \pi(\beta_j|\lambda_j)\pi(d\lambda_j)$ ($\pi(\beta_j) = \int \pi(\beta_j|\tilde{\lambda_j})\pi(d\tilde{\lambda_j})$, respectively); consequently, we can just note that, when the conditioning parameters are considered, the two correspond to $L2$ normalization with different coefficients:
+$$\pi(\beta_j|\lambda_j)=-\frac{\beta^2}{2\lambda_j^2\tau^2}$$
+$$\pi(\beta_j|\tilde{\lambda_j})=-\frac{\beta^2}{2\tilde{\lambda_j^2}\tau^2}$$
+
+**Plots - Unit Balls**
+
+```{r}
+# This is just one possible layout for your plots. Feel free to delete it and create your own.
+
+# Normal
+x_norm <- seq(-1, 1, length.out = 1000)
+df_norm <- rbind(
+    data.frame(x = x_norm, y = sqrt(1-x_norm^2), branch = "pos"), # positive y plane
+    data.frame(x = x_norm, y = -sqrt(1-x_norm^2), branch = "neg") # negative y plane
+)
+p_norm <- ggplot(df_norm, aes(x = x, y = y, group = branch)) +
+    geom_line(color = "steelblue") +
+    coord_fixed(ratio = 1) +
+    ggtitle("Normal") +
+    theme_minimal()
+
+# Laplace
+x_lap <- seq(-1, 1, length.out = 1000)
+df_lap <- rbind(
+    data.frame(x = x_lap, y = 1 - abs(x_lap), branch = "pos"),
+    data.frame(x = x_lap, y = -(1 - abs(x_lap)), branch = "neg")
+)
+p_lap <- ggplot(df_lap, aes(x = x, y = y, group = branch)) +
+    geom_line(color = "steelblue") +
+    coord_fixed(ratio = 1) +
+    ggtitle("Laplace") +
+    theme_minimal()
+
+# Horseshoe
+
+# Horseshoe: pen(b) = -log(log(1 + 2*tau^2/b^2)), tau = 1
+# pen(b1) + pen(b2) = 1  ->  b2 = ± sqrt( 2 / (exp(exp(-(1 - pen(b1)))) - 1) )
+pen_hs <- function(b, tau = 1) -log(log(1 + 2 * tau^2 / b^2))
+x_hs <- seq(-5, 5, length.out = 1000)
+y_hs <- sqrt( 2 / (exp(exp(-(1 - pen_hs(x_hs)))) - 1) )
+df_hs <- rbind(
+    data.frame(x = x_hs, y = y_hs, branch = "pos"),
+    data.frame(x = x_hs, y = -y_hs, branch = "neg")
+)
+p_hs <- ggplot(df_hs, aes(x = x, y = y, group = branch)) +
+    geom_line(color = "steelblue") +
+    coord_fixed(ratio = 1) +
+    ggtitle("Horseshoe") +
+    theme_minimal()
+
+# Show
+p_norm | p_lap | p_hs
+```
+
+
+# Exercise 2:
+
+1) Implement the different priors in Stan and run the MCMC algorithms on the dataset. For priors $(1)$, $(2)$, $(5)$ and $(6)$ add another level of hierarchy by assuming:
+
+$$
+       \tau \sim \mathcal{HC}(0,1).
+$$
+  
+For the spike-and-slab priors (3)-(4) select $\tau_1$ such that $P(|\beta_j| < 0.1) > 0.25$ and $\tau_2$ such that $P(|\beta_j| > 10) >  0.25$.  
+
+*(Hint: $\mathbb{P}\left(|\beta_j| < 0.1 \right) = \mathbb{P}\left(|\beta_j| < 0.1 | p_j = 1\right)           \mathbb{P}\left(p_j = 1\right) + \mathbb{P}\left(|\beta_j| < 0.1 | p_j = 0\right) \mathbb{P}\left(p_j = 0\right) \geq 0.5 \mathbb{P}\left(|\beta_j| < 0.1 | p_j = 1\right)$)*
+
+  
+    
+
+2) Comment on the different results obtained. Focus in particular on:
+    a. Which model gives the best predictive performance?
+    b. Are there some sampling difficulties specific to some models?
+    
+    
+```{r}
+# Data input for Stan
+reg_data <- list(
+    N = length(y),
+    P = ncol(X),
+    y = y,
+    X = X
+)
+```
+
+# Normal Regression
+
+```{r message=FALSE, warning=FALSE}
+# Your code goes here
+normal_reg <- "
+  data {
+    int<lower=0> N;
+    int<lower=0> P;
+    matrix[N, P] X;
+    vector[N] y;
+  }
+  parameters {
+    real alpha;
+    vector[P] beta;
+    real<lower=0> sigma;
+    real<lower=0> tau;
+  }
+  model {
+    alpha ~ normal(0, 10);
+    tau ~ cauchy(0, 1);
+    sigma ~ normal(0, 5);
+    beta ~ normal(0, tau);
+
+    y ~ normal(alpha + X * beta, sigma);
+  }
+  generated quantities {
+    vector[N] log_lik;
+    for (i in 1:N) {
+      log_lik[i] = normal_lpdf(y[i] | alpha + X[i] * beta, sigma);
+    }
+  }
+"
+
+# Write stan model to file
+stan_file <- "./stan/normal.stan"
+writeLines(normal_reg, stan_file)
+
+# Compile stan model
+normal_reg_model <- cmdstan_model(stan_file)
+```
+
+```{r}
+fit_normal <- normal_reg_model$sample(
+    data = reg_data,
+    chains = 4,
+    iter_warmup = 2500,
+    iter_sampling = 2500,
+    parallel_chains = 4,
+    refresh = 500
+)
+
+draws_normal <- as_draws_df(fit_normal)
+```
+
+```{r}
+mcmc_trace(draws_normal, pars = c("alpha", "sigma", "tau"))
+mcmc_dens_overlay(draws_normal, pars = c("alpha", "sigma", "tau"))
+```
+
+# Laplace Regression
+
+```{r message=FALSE, warning=FALSE}
+# Your code goes here
+laplace_reg = "
+  data {
+    int<lower=0> N;
+    int<lower=0> P;
+    matrix[N, P] X;
+    vector[N] y;
+  }
+  parameters {
+    real alpha;
+    vector[P] beta;
+    real<lower=0> sigma;
+    real<lower=0> tau;
+  }
+  model {
+    alpha ~ normal(0, 10);
+    tau ~ cauchy(0, 1);
+    sigma ~ normal(0, 5);
+    beta ~ normal(0, tau);
+
+    y ~ normal(alpha + X * beta, sigma);
+  }
+  generated quantities {
+    vector[N] log_lik;
+    for (i in 1:N) {
+      log_lik[i] = normal_lpdf(y[i] | alpha + X[i] * beta, sigma);
+    }
+  }
+"
+
+# Write stan model to file
+stan_file <- "./stan/laplace.stan"
+writeLines(laplace_reg, stan_file)
+
+# Compile stan model
+laplace_reg_model <- cmdstan_model(stan_file)
+```
+
+```{r}
+fit_laplace <- laplace_reg_model$sample(
+    data = reg_data,
+    chains = 4,
+    iter_warmup = 2500,
+    iter_sampling = 2500,
+    parallel_chains = 4,
+    refresh = 500
+)
+
+draws_laplace <- as_draws_df(fit_laplace)
+```
+
+```{r}
+mcmc_trace(draws_laplace, pars = c("alpha", "sigma", "tau"))
+mcmc_dens_overlay(draws_laplace, pars = c("alpha", "sigma", "tau"))
+```
+# Spike and Slab Regression 
+
+```{r message=FALSE, warning=FALSE}
+# Your code goes here
+spike_slab_reg <- "
+  data {
+    int<lower=0> N;
+    int<lower=0> P;
+    matrix[N, P] X;
+    vector[N] y;
+    real<lower=0> tau1;
+    real<lower=0> tau2;
+  }
+  parameters {
+    real alpha;
+    vector[P] beta;
+    real<lower=0> sigma;
+  }
+  model {
+    alpha ~ normal(0, 10);
+    sigma ~ normal(0, 5);
+    for (j in 1:P) {
+      target += log_mix(0.5,
+                        normal_lpdf(beta[j] | 0, tau1),
+                        normal_lpdf(beta[j] | 0, tau2));
+    }
+
+    y ~ normal(alpha + X * beta, sigma);
+  }
+  generated quantities {
+    vector[N] log_lik;
+    for (i in 1:N) {
+      log_lik[i] = normal_lpdf(y[i] | alpha + X[i] * beta, sigma);
+    }
+  }
+"
+
+# Write stan model to file
+stan_file <- "./stan/spike_slab.stan"
+writeLines(spike_slab_reg, stan_file)
+
+# Compile stan model
+spike_slab_reg_model <- cmdstan_model(stan_file)
+```
+
+```{r}
+fit_spike_slab <- spike_slab_reg_model$sample(
+    data=c(reg_data, list(tau1=0.1, tau2=20)),
+    iter_warmup = 2500,
+    iter_sampling = 2500,
+    chains = 4,
+    parallel_chains = 4,
+    refresh = 500
+)
+
+draws_spike_slab <- as_draws_df(fit_spike_slab)
+```
+
+```{r}
+mcmc_trace(draws_spike_slab, pars = c("alpha", "sigma"))
+mcmc_dens_overlay(draws_spike_slab, pars = c("alpha", "sigma"))
+```
+
+# Spike and Slab Lasso regression
+
+```{r message=FALSE, warning=FALSE}
+# Your code goes here
+spike_slab_lasso_reg = "
+  data {
+    int<lower=0> N;
+    int<lower=0> P;
+    matrix[N, P] X;
+    vector[N] y;
+    real<lower=0> tau1;
+    real<lower=0> tau2;
+  }
+  parameters {
+    real alpha;
+    vector[P] beta;
+    real<lower=0> sigma;
+  }
+  model {
+    alpha ~ normal(0, 10);
+    sigma ~ normal(0, 5);
+    for (j in 1:P) {
+      target += log_mix(0.5,
+                        double_exponential_lpdf(beta[j] | 0, tau1),
+                        double_exponential_lpdf(beta[j] | 0, tau2));
+    }
+
+    y ~ normal(alpha + X * beta, sigma);
+  }
+  generated quantities {
+    vector[N] log_lik;
+    for (i in 1:N) {
+      log_lik[i] = normal_lpdf(y[i] | alpha + X[i] * beta, sigma);
+    }
+  }
+"
+
+# Write stan model to file
+stan_file <- "./stan/spike_slab.stan"
+writeLines(spike_slab_lasso_reg, stan_file)
+
+# Compile stan model
+spike_slab_lasso_reg_model <- cmdstan_model(stan_file)
+```
+
+```{r}
+fit_spike_slab_lasso <- spike_slab_lasso_reg_model$sample(
+    iter_warmup = 2500,
+    iter_sampling = 2500,
+    data=c(reg_data, list(tau1=0.1, tau2=20)),
+    chains = 4,
+    parallel_chains = 4,
+    refresh = 500
+)
+
+draws_spike_slab_lasso <- as_draws_df(fit_spike_slab_lasso)
+```
+
+```{r}
+mcmc_trace(draws_spike_slab_lasso, pars = c("alpha", "sigma"))
+mcmc_dens_overlay(draws_spike_slab_lasso, pars = c("alpha", "sigma"))
+```
+
+# Horseshoe Regression
+
+```{r message=FALSE, warning=FALSE}
+# Your code goes here
+horseshoe_reg = "
+  data {
+    int<lower=0> N;
+    int<lower=0> P;
+    matrix[N, P] X;
+    vector[N] y;
+  }
+  parameters {
+    real alpha;
+    vector[P] z;
+    vector<lower=0>[P] lambda;
+    real<lower=0> tau;
+    real<lower=0> sigma;
+  }
+  transformed parameters {
+    vector[P] beta = z .* lambda * tau;
+  }
+  model {
+    alpha ~ normal(0, 10);
+    sigma ~ normal(0, 5);
+    tau ~ cauchy(0, 1);
+    lambda ~ cauchy(0, 1);
+    z ~ std_normal();
+
+    y ~ normal(alpha + X * beta, sigma);
+  }
+  generated quantities {
+    vector[N] log_lik;
+    for (i in 1:N) {
+      log_lik[i] = normal_lpdf(y[i] | alpha + X[i] * beta, sigma);
+    }
+  }
+"
+
+# Write stan model to file
+stan_file <- "./stan/horseshoe.stan"
+writeLines(horseshoe_reg, stan_file)
+
+# Compile stan model
+horseshoe_reg_model <- cmdstan_model(stan_file)
+```
+
+```{r}
+fit_horseshoe_reg <- horseshoe_reg_model$sample(
+    data = reg_data,
+    adapt_delta = 0.95,
+    chains = 4,
+    parallel_chains = 4,
+    iter_warmup = 2500,
+    iter_sampling = 2500,
+    refresh = 500
+)
+
+draws_horseshoe <- as_draws_df(fit_horseshoe_reg)
+```
+
+```{r}
+mcmc_trace(draws_horseshoe, pars = c("alpha", "sigma", "tau"))
+mcmc_dens_overlay(draws_horseshoe, pars = c("alpha", "sigma", "tau"))
+```
+
+# Finnish Horseshoe Regression
+
+```{r message=FALSE, warning=FALSE}
+# Your code goes here
+finnish_horseshoe_reg = "
+  data {
+    int<lower=0> N;
+    int<lower=0> P;
+    matrix[N, P] X;
+    vector[N] y;
+  }
+  parameters {
+    real alpha;
+    vector[P] z;
+    vector<lower=0>[P] lambda;
+    real<lower=0> tau;
+    real<lower=0> sigma;
+  }
+  transformed parameters {
+    vector[P] beta = z .* lambda * tau;
+  }
+  model {
+    alpha ~ normal(0, 10);
+    sigma ~ normal(0, 5);
+    tau ~ cauchy(0, 1);
+    lambda ~ cauchy(0, 1);
+    z ~ std_normal();
+
+    y ~ normal(alpha + X * beta, sigma);
+  }
+  generated quantities {
+    vector[N] log_lik;
+    for (i in 1:N) {
+      log_lik[i] = normal_lpdf(y[i] | alpha + X[i] * beta, sigma);
+    }
+  }
+"
+
+# Write stan model to file
+stan_file <- "./stan/finnish_horseshoe.stan"
+writeLines(finnish_horseshoe_reg, stan_file)
+
+# Compile stan model
+finnish_horseshoe_reg_model <- cmdstan_model(stan_file)
+```
+
+```{r}
+fit_finnish_horseshoe_reg <- finnish_horseshoe_reg_model$sample(
+    data = c(reg_data, list(a = 2, b = 4)),
+    adapt_delta = 0.95,
+    iter_warmup = 2500,
+    iter_sampling = 2500,
+    chains = 4,
+    parallel_chains = 4,
+    refresh = 500
+)
+
+draws_horseshoe <- as_draws_df(fit_finnish_horseshoe_reg)
+```
+
+```{r}
+mcmc_trace(draws_horseshoe, pars = c("alpha", "sigma", "tau"))
+mcmc_dens_overlay(draws_horseshoe, pars = c("alpha", "sigma", "tau"))
+```
+
+# Model Comparison
+
+```{r}
+# Compare predictive performance of the models (you can use, for example, the package loo)
+```
+
+## Exercise 3: Variable Selection
+
+Given that all the priors are absolutely continuous, $\mathbb{P}(\beta_j = 0 \mid \mathbf{y}) = 0$ for all $j$.  
+Hence we propose to perform variable selection using hard-shrinkages: we keep only the variables whose 95% posterior credible interval does not contain zero.
+
+1) Implement the hard-shrinkage criterion (to get the posterior credible interval, you can use the `arviz.hdi` function)
+
+2) Which variables are selected from the different models? Do they agree?
+
+# Solution
+
+```{r}
+
+```
+
+# Exercise 4: take me to the hierarchy-land
+
+
+We move on to considering the dataset with all the responses. By considering a multiple-linear model we assume
+
+$$
+    y_{ik} = \alpha + x_i^T \beta_k + \varepsilon_{ik}, \quad \varepsilon_{ik} \iid \mathcal{N}(0, \sigma^2_k)
+$$
+
+where $i$ is the index of the patient and $k$ is the index of the drug.
+
+Of course, different models (one for each $k$) could be fitted independently, but a smarter alternative would be to model everithing jointly using a hierarchical model.
+
+Let $\beta_k = (\beta_{k, 1}, \ldots, \beta_{k, p})$. We want to encourage a priori the following idea: if a variable (genetic mutation) is responsible for an increase (resp decrease) of the resistance to drug $k$, it is likely that il will be responsible for the resistance to other drugs as well.
+
+Statistically, this means that if $\beta_{k, j}$ is substantially different from zero, also $\beta_{k^\prime, j}$ should be. Analogously, we can assume the opposite: if $\beta_{k, j} \approx 0$ we want to encourage $\beta_{k^\prime, j} \approx 0$.
+
+This later idea can be easily built in a hierarchical model.
+
+Consider for instance the spike-and-slab model
+
+\begin{align*}
+    \beta_{jk} \mid p_{jk} &\ind p_{jk}\ \mathcal{N}(0, \tau_1) + (1 - p_{jk})\ \mathcal{N}(0, \tau_2) \\
+    p_{j1}, \ldots p_{jK} \mid p_{0j} &\iid \text{Bern}(p_{0j}) \\
+    p_{0j} &\iid \text{Beta}(a, b) \quad j=1, \ldots, p 
+\end{align*}
+
+1) Implement the hierarchical spike and slab model in Stan, consider only the first 100 observations and 20 covariates, for computational reasons. Drop all the observations with missing values
+
+2) Build an analogous of the hierarchical spike and slab by starting from the regularised horseshoe prior  
+   *(Hint: think about what is the role of the parameter $\lambda_j$)*
+   
+
+```{r}
+# Select first 100 rows and two drugs and take the log
+Y <- Y[, c("IDV", "NFV")]
+y <- log(as.matrix(Y)[1:100, ])
+X <- as.matrix(X)[1:100, 1:20]
+
+# Data dictionary for Stan
+reg_data <- list(
+    N = nrow(y),
+    P = ncol(X),
+    K = ncol(y),
+    y = y,
+    X = X
+)
+```
+
+```{r}
+# Your code goes here
+hier_spike_slab_reg <- ""
+
+# Write stan model to file
+stan_file <- "./stan/hier_spike_slab.stan"
+writeLines(hier_spike_slab_reg, stan_file)
+
+# Compile stan model
+hier_spike_slab_reg_model <- cmdstan_model(stan_file)
+```
+
+```{r}
+# Run MCMC and retrieve chains
+hier_spike_slab_fit <- hier_spike_slab_reg_model$sample(
+    data = reg_data,
+    chains = 4,
+    parallel_chains = 4,
+    iter_warmup = 1000,
+    iter_sampling = 1000,
+    adapt_delta = 0.9
+)
+```
+
+```{r}
+# Traceplots (beta)
+```
+
+```{r}
+# 95% Credible Intervals for beta
+```
+
+```{r}
+# Traceplots (p0s)
+```
+
+**Hierarchical Regularised Horseshoe Regression**
+
+```{r}
+# Your code goes here
+hier_finnish_horseshoe_reg <- ""
+
+# Write stan model to file
+stan_file <- "./stan/hier_finnish_horseshoe.stan"
+writeLines(hier_finnish_horseshoe_reg, stan_file)
+
+# Compile stan model
+hier_finnish_horseshoe_reg_model <- cmdstan_model(stan_file)
+```
+
+
+```{r}
+# Run MCMC and retrieve chains
+hier_finnish_horseshoe_fit <- hier_finnish_horseshoe_reg_model$sample(
+    data = reg_data,
+    chains = 4,
+    parallel_chains = 4,
+    iter_warmup = 1000,
+    iter_sampling = 1000,
+    adapt_delta = 0.9
+)
+```
+
+```{r}
+# Traceplots (beta)
+```
+
+```{r}
+# 95% Credible Intervals for beta
+```
+
+
+
+
+
