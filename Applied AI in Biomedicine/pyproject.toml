@@ -25,5 +25,8 @@ dependencies = [
     "lime",
     "numpy",
     "torchvision",
-    "scikit-image (>=0.26.0,<0.27.0)"
+    "scikit-image (>=0.26.0,<0.27.0)",
+    "opencv-python>=5.1.0.95",
+    "tensorflow>=2.21.0",
+    "openpyxl>=3.1.5",
 ]
